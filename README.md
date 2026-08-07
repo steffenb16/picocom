@@ -64,6 +64,34 @@ For all command line options:
 picocom --help
 ```
 
+### Interactive commands
+
+All commands are prefixed by the escape key (`C-a` by default):
+
+| Key sequence | Action |
+|---|---|
+| `C-a C-x` | Exit picocom (reset port) |
+| `C-a C-q` | Exit picocom (no port reset) |
+| `C-a C-v` | Show current port settings |
+| `C-a C-h` | Show help |
+| `C-a C-k` | Show available command keys |
+| `C-a C-b` | Set baud rate |
+| `C-a C-u` | Increase baud rate to next standard value |
+| `C-a C-d` | Decrease baud rate to previous standard value |
+| `C-a C-f` | Cycle flow control mode |
+| `C-a C-y` | Cycle parity mode |
+| `C-a C-i` | Cycle data bits |
+| `C-a C-j` | Cycle stop bits |
+| `C-a C-p` | Pulse DTR |
+| `C-a C-t` | Toggle DTR |
+| `C-a C-g` | Toggle RTS |
+| `C-a C-c` | Toggle local echo |
+| `C-a C-s` | Send file |
+| `C-a C-r` | Receive file |
+| `C-a C-l` | Toggle logging to file |
+| `C-a C-w` | Send hex string |
+| `C-a C-\` | Send break |
+
 ### Automatic port reconnection
 
 If the port disconnects (adapter unplugged, or suspended by Windows
@@ -84,6 +112,20 @@ Press `C-c` to cancel reconnection and exit.
 `--send-cmd` converts LF to CR in sent ASCII files, matching what most
 target machines expect as a line terminator. Use `C-a C-s` to
 send an ASCII file.
+
+### Creating a Windows shortcut
+
+To launch picocom directly from the Windows desktop or taskbar, create
+a shortcut with the following as the **Target**:
+
+```
+C:\msys64\usr\bin\mintty.exe --hold error -t "My Device" -e C:\path\to\picocom\picocom --baud 115200 --flow x --imap crcrlf --send-cmd "sed -z 's/\n/\r/g'" /dev/ttyS4
+```
+
+- `--hold error` keeps the mintty window open if picocom exits with an error
+- `-t "My Device"` sets the window title
+- `-e` passes the remaining arguments as the command to run inside mintty
+- Adjust the COM port (`/dev/ttyS4`), baud rate, and flow control to match your device
 
 ## License
 

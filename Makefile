@@ -30,24 +30,23 @@ FEATURE_SANITIZE ?= 0
 # MinGW-targeted build.
 ALLOW_MINGW ?= 0
 
-# Detect POSIX-on-Windows environments (MSYS2, MinGW shell, Cygwin).
+# Detect MSYS2 environment.
 UNAME_S := $(shell uname -s 2>/dev/null)
 WINDOWS_POSIX := 0
-ifneq (,$(filter MSYS% MINGW% CYGWIN%,$(UNAME_S)))
+ifneq (,$(filter MSYS%,$(UNAME_S)))
 WINDOWS_POSIX := 1
 endif
 
 CC_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
 
-# picocom depends heavily on POSIX termios APIs, which are not provided
-# by MinGW CRT headers. Use an MSYS or Cygwin compiler instead.
+# picocom depends heavily on POSIX termios APIs which MinGW CRT does not provide.
 ifneq ($(ALLOW_MINGW),1)
 ifneq (,$(findstring mingw,$(CC_MACHINE)))
-$(error Unsupported toolchain target '$(CC_MACHINE)'. Use MSYS2 MSYS gcc or Cygwin gcc, or set ALLOW_MINGW=1 to force an experimental build)
+$(error Unsupported toolchain target '$(CC_MACHINE)'. Use MSYS2 MSYS gcc, or set ALLOW_MINGW=1 to force an experimental build)
 endif
 endif
 
-# libconfuse is usually not present in default Windows POSIX installs.
+# libconfuse is usually not present in default MSYS2 installs.
 # Keep config file support opt-in there unless explicitly requested.
 ifeq ($(WINDOWS_POSIX),1)
 ifeq ($(origin FEATURE_CONFIGFILE), default)
