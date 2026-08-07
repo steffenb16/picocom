@@ -26,13 +26,42 @@ FEATURE_COVERAGE ?= 0
 # Set this to 1 to enable address sanitization checks.
 FEATURE_SANITIZE ?= 0
 
+# Set this to 1 only if you intentionally want to experiment with a
+# MinGW-targeted build.
+ALLOW_MINGW ?= 0
+
+# Detect POSIX-on-Windows environments (MSYS2, MinGW shell, Cygwin).
+UNAME_S := $(shell uname -s 2>/dev/null)
+WINDOWS_POSIX := 0
+ifneq (,$(filter MSYS% MINGW% CYGWIN%,$(UNAME_S)))
+WINDOWS_POSIX := 1
+endif
+
+CC_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
+
+# picocom depends heavily on POSIX termios APIs, which are not provided
+# by MinGW CRT headers. Use an MSYS or Cygwin compiler instead.
+ifneq ($(ALLOW_MINGW),1)
+ifneq (,$(findstring mingw,$(CC_MACHINE)))
+$(error Unsupported toolchain target '$(CC_MACHINE)'. Use MSYS2 MSYS gcc or Cygwin gcc, or set ALLOW_MINGW=1 to force an experimental build)
+endif
+endif
+
+# libconfuse is usually not present in default Windows POSIX installs.
+# Keep config file support opt-in there unless explicitly requested.
+ifeq ($(WINDOWS_POSIX),1)
+ifeq ($(origin FEATURE_CONFIGFILE), default)
+FEATURE_CONFIGFILE := 0
+endif
+endif
+
 VERSION := $(shell git describe --tags --long || echo "dev")
 -include version.mk
 
 PANDOC ?= pandoc
 HTMLDOC ?= htmldoc
 
-#CC ?= gcc
+CC ?= gcc
 CPPFLAGS += -DVERSION_STR=\"$(VERSION)\" $(EXTRA_CPPFLAGS)
 CFLAGS += -Wall -g $(EXTRA_CFLAGS)
 
@@ -161,7 +190,7 @@ endif
 # use gcc-specific flags. This allows us to compile with
 # clang (e.g. on FreeBSD).
 ISGCC = $(shell $(CC) -v 2>&1 | grep -c gcc.version)
-DISTID = $(shell . /etc/os-release; echo $$ID)
+DISTID = $(shell [ -r /etc/os-release ] && . /etc/os-release; echo $$ID)
 
 test_picocom: CPPFLAGS += -DTESTING
 test_picocom: LDLIBS += -lcheck -lm

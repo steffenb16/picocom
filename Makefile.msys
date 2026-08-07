@@ -1,0 +1,8 @@
+# Build picocom under MSYS2.
+#
+# Usage:
+#   make -f Makefile.msys          # build binary
+
+FEATURE_CONFIGFILE ?= 0
+
+include Makefile

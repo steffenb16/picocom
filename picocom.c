@@ -129,6 +129,7 @@ struct { const char *name; int value; } valid_map_values[] = {
 #define KEY_KEYS    CKEY('k') /* show available command keys */
 #define KEY_SEND    CKEY('s') /* send file */
 #define KEY_RECEIVE CKEY('r') /* receive file */
+#define KEY_LOG     CKEY('l') /* toggle capture to logfile */
 #define KEY_HEX     CKEY('w') /* write hex */
 #define KEY_BREAK   CKEY('\\') /* break */
 
@@ -482,6 +483,7 @@ file_completion_cb (const char *buf, linenoiseCompletions *lc)
             if (strncmp(basen, dp->d_name, baselen) == 0) {
                 /* add 2 extra bytes for possible / in middle & at end */
                 fullpath = (char *) malloc(namelen + dirlen + 3);
+                if ( ! fullpath ) break;
                 memcpy(fullpath, dirn, dirlen + 1);
                 if (fullpath[dirlen-1] != '/')
                     strcat(fullpath, "/");
@@ -653,9 +655,13 @@ cleanup (int drain, int noreset, int hup)
         tty_q.buff = NULL;
     }
     free(opts.port);
+    if (log_fd >= 0) {
+        close(log_fd);
+        log_fd = -1;
+    }
     if (opts.log_filename) {
         free(opts.log_filename);
-        close(log_fd);
+        opts.log_filename = NULL;
     }
 }
 
@@ -997,6 +1003,8 @@ show_keys()
               KEYC(KEY_SEND));
     fd_printf(STO, "*** [C-%c] : Receive file\r\n",
               KEYC(KEY_RECEIVE));
+    fd_printf(STO, "*** [C-%c] : Toggle serial input capture to logfile\r\n",
+              KEYC(KEY_LOG));
     fd_printf(STO, "*** [C-%c] : Show port settings\r\n",
               KEYC(KEY_STATUS));
     fd_printf(STO, "*** [C-%c] : Show this message\r\n",
@@ -1114,7 +1122,9 @@ run_cmd(int fd, const char *cmd, const char *args_extra)
         argv[argc] = NULL;
 
         /* run external command */
+#ifdef DEBUG_RUN_CMD
         fd_printf(STE, "$ %s %s\n", cmd, args_extra);
+#endif
         establish_child_signal_handlers();
         sigprocmask(SIG_SETMASK, &sigm_old, NULL);
         execvp(argv[0], argv);
@@ -1310,6 +1320,34 @@ do_command (unsigned char c)
         run_cmd(tty_fd, xfr_cmd, fname);
         free(fname);
         break;
+    case KEY_LOG:
+        if ( log_fd >= 0 ) {
+            close(log_fd);
+            log_fd = -1;
+            if ( opts.log_filename ) {
+                free(opts.log_filename);
+                opts.log_filename = NULL;
+            }
+            fd_printf(STO, "\r\n*** logfile closed ***\r\n");
+        } else {
+            fname = read_filename();
+            if (fname == NULL) {
+                fd_printf(STO, "*** cannot read filename ***\r\n");
+                break;
+            }
+            log_fd = open(fname, O_CREAT | O_RDWR | O_APPEND,
+                          S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH);
+            if ( log_fd < 0 ) {
+                fd_printf(STO, "\r\n*** cannot open logfile: %s ***\r\n",
+                          strerror(errno));
+                free(fname);
+                break;
+            }
+            if ( opts.log_filename ) free(opts.log_filename);
+            opts.log_filename = fname;
+            fd_printf(STO, "\r\n*** logfile: %s ***\r\n", opts.log_filename);
+        }
+        break;
     case KEY_HEX:
         n = read_hex(hexbuf, sizeof(hexbuf));
         if ( n < 0 ) {
@@ -1347,7 +1385,8 @@ enum le_reason {
     LE_CMD,
     LE_IDLE,
     LE_STDIN,
-    LE_SIGNAL
+    LE_SIGNAL,
+    LE_DISCONNECT
 };
 
 enum le_reason
@@ -1392,6 +1431,9 @@ loop(void)
         if ( r < 0 )  {
             if ( errno == EINTR )
                 continue;
+            /* device unplugged (EACCES on MSYS2/Windows, EIO/ENXIO on Linux) */
+            else if ( errno == EACCES || errno == EIO || errno == ENXIO )
+                return LE_DISCONNECT;
             else
                 fatal("select failed: %d : %s", errno, strerror(errno));
         }
@@ -1463,14 +1505,16 @@ loop(void)
                 n = read(tty_fd, &buff_rd, sizeof(buff_rd));
             } while (n < 0 && errno == EINTR);
             if (n == 0) {
-                fatal("read zero bytes from port");
+                return LE_DISCONNECT;
             } else if ( n < 0 ) {
-                if ( errno != EAGAIN && errno != EWOULDBLOCK )
+                if ( errno == EACCES || errno == EIO || errno == ENXIO )
+                    return LE_DISCONNECT;
+                else if ( errno != EAGAIN && errno != EWOULDBLOCK )
                     fatal("read from port failed: %s", strerror(errno));
             } else {
                 int i;
                 char *bmp = &buff_map[0];
-                if ( opts.log_filename )
+                if ( log_fd >= 0 )
                     if ( writen_ni(log_fd, buff_rd, n) < n )
                         fatal("write to logfile failed: %s", strerror(errno));
                 for (i = 0; i < n; i++) {
@@ -1491,9 +1535,12 @@ loop(void)
             do {
                 n = write(tty_fd, tty_q.buff, sz);
             } while ( n < 0 && errno == EINTR );
-            if ( n <= 0 )
+            if ( n <= 0 ) {
+                if ( errno == EACCES || errno == EIO || errno == ENXIO )
+                    return LE_DISCONNECT;
                 fatal("write to port failed: %s", strerror(errno));
-            if ( opts.lecho && opts.log_filename )
+            }
+            if ( opts.lecho && log_fd >= 0 )
                 if ( writen_ni(log_fd, tty_q.buff, n) < n )
                     fatal("write to logfile failed: %s", strerror(errno));
             memmove(tty_q.buff, tty_q.buff + n, tty_q.len - n);
@@ -2071,6 +2118,49 @@ init_defaults()
     opts.send_cmd = strdup(DEFAULT_SEND_CMD);
 }
 
+static int
+open_and_configure_port (void)
+{
+    int r;
+
+    tty_fd = open(opts.port, O_RDWR | O_NONBLOCK | O_NOCTTY);
+    if ( tty_fd < 0 ) return -1;
+
+#ifdef TIOCEXCL
+    if ( opts.excl ) {
+        if ( ioctl(tty_fd, TIOCEXCL) < 0 ) {
+            close(tty_fd); tty_fd = -1; return -1;
+        }
+    }
+#endif
+#ifdef USE_FLOCK
+    if ( ! opts.nolock ) {
+        r = flock(tty_fd, LOCK_EX | LOCK_NB);
+        if ( r < 0 ) { close(tty_fd); tty_fd = -1; return -1; }
+    }
+#endif
+    if ( opts.noinit ) {
+        r = term_add(tty_fd);
+    } else {
+        r = term_set(tty_fd,
+                     1,
+                     opts.baud,
+                     opts.parity,
+                     opts.databits,
+                     opts.stopbits,
+                     opts.flow,
+                     1,
+                     !opts.noreset);
+    }
+    if ( r < 0 ) { close(tty_fd); tty_fd = -1; return -1; }
+    set_dtr_rts();
+    r = term_apply(tty_fd, 0);
+    if ( r < 0 ) { term_erase(tty_fd); close(tty_fd); tty_fd = -1; return -1; }
+    set_dtr_rts();
+    set_tty_write_sz(term_get_baudrate(tty_fd, NULL));
+    return 0;
+}
+
 #ifndef TESTING
 int
 main (int argc, char *argv[])
@@ -2114,49 +2204,14 @@ main (int argc, char *argv[])
             fatal("cannot open %s: %s", opts.log_filename, strerror(errno));
     }
 
-    tty_fd = open(opts.port, O_RDWR | O_NONBLOCK | O_NOCTTY);
-    if (tty_fd < 0)
+    if ( open_and_configure_port() < 0 )
         fatal("cannot open %s: %s", opts.port, strerror(errno));
 
-    if (opts.excl)
-        ioctl(tty_fd, TIOCEXCL);
-
-#ifdef USE_FLOCK
-    if ( ! opts.nolock ) {
-        r = flock(tty_fd, LOCK_EX | LOCK_NB);
-        if ( r < 0 )
-            fatal("cannot lock %s: %s", opts.port, strerror(errno));
-    }
+    if (opts.excl) {
+#ifndef TIOCEXCL
+        pinfo("!! --excl requested, but TIOCEXCL is not supported on this platform\r\n");
 #endif
-
-    if ( opts.noinit ) {
-        r = term_add(tty_fd);
-    } else {
-        r = term_set(tty_fd,
-                     1,              /* raw mode. */
-                     opts.baud,      /* baud rate. */
-                     opts.parity,    /* parity. */
-                     opts.databits,  /* data bits. */
-                     opts.stopbits,  /* stop bits. */
-                     opts.flow,      /* flow control. */
-                     1,              /* local or modem */
-                     !opts.noreset); /* hup-on-close. */
     }
-    if ( r < 0 )
-        fatal("failed to add port: %s", term_strerror(term_errno, errno));
-    /* Set DTR and RTS status, as quickly as possible after opening
-       the serial port (i.e. before configuring it) */
-    set_dtr_rts();
-    r = term_apply(tty_fd, 0);
-    if ( r < 0 )
-        fatal("failed to config port: %s",
-              term_strerror(term_errno, errno));
-    /* Set DTR and RTS status *again* after configuring the port. On
-       some systems term_apply() resets the status of DTR and / or
-       RTS */
-    set_dtr_rts();
-
-    set_tty_write_sz(term_get_baudrate(tty_fd, NULL));
 
     /* Check for settings mismatch and print warning */
     if ( !opts.quiet && !opts.noinit && show_status(1) != 0 ) {
@@ -2222,14 +2277,29 @@ main (int argc, char *argv[])
 #endif
     pinfo("Terminal ready\r\n");
 
-    /* Enter main processing loop */
-    ler = loop();
+    /* Enter main processing loop, reconnecting on port disconnect */
+    do {
+        ler = loop();
+        if ( ler == LE_DISCONNECT ) {
+            pinfo("\r\n** Port disconnected. Reconnecting... **\r\n");
+            term_erase(tty_fd);
+            close(tty_fd);
+            tty_fd = -1;
+            tty_q.len = 0;
+            while ( ! sig_exit && open_and_configure_port() < 0 ) {
+                pinfo("** Reconnect failed, retrying... **\r\n");
+                sleep(1);
+            }
+            if ( ! sig_exit )
+                pinfo("** Reconnected. **\r\n");
+        }
+    } while ( ler == LE_DISCONNECT && ! sig_exit );
 
     /* Terminating picocom */
     pinfo("\r\n");
     pinfo("Terminating...\r\n");
 
-    if ( ler == LE_CMD || ler == LE_SIGNAL )
+    if ( ler == LE_CMD || ler == LE_SIGNAL || ler == LE_DISCONNECT )
         cleanup(0 /* drain */, opts.noreset, opts.hangup);
     else
         cleanup(1 /* drain */, opts.noreset, opts.hangup);
