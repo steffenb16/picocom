@@ -623,8 +623,13 @@ cleanup (int drain, int noreset, int hup)
            drain, and then resetting f/c to it's original setting. If
            the real flush above does works, then the fake one should
            amount to instantaneously switching f/c to none and then
-           back to its proper setting. */
-        if ( opts.flow != FC_NONE ) term_fake_flush(tty_fd);
+           back to its proper setting.
+           term_fake_flush() still calls tcdrain(), which can block
+           forever if the remote end never releases flow-control (or
+           the port has gone away). Only attempt it when we were asked
+           to drain in the first place (i.e. not on a signal-induced
+           exit), so that Ctrl-C / kill always terminates promptly. */
+        if ( drain && opts.flow != FC_NONE ) term_fake_flush(tty_fd);
         term_set_hupcl(tty_fd, !noreset || hup);
         term_apply(tty_fd, 1);
         if ( noreset ) {
@@ -787,6 +792,24 @@ map_and_write (int fd, int map, char c)
     if ( n )
         if ( writen_ni(fd, b, n) < n )
             fatal("write to stdout failed: %s", strerror(errno));
+}
+
+void
+serial_input_write (const char *buff_rd, int n)
+{
+    char buff_map[TTY_RD_SZ * M_MAXMAP];
+    char *bmp = &buff_map[0];
+    int i;
+
+    if ( log_fd >= 0 )
+        if ( writen_ni(log_fd, buff_rd, n) < n )
+            fatal("write to logfile failed: %s", strerror(errno));
+    for (i = 0; i < n; i++) {
+        bmp += do_map(bmp, opts.imap, buff_rd[i]);
+    }
+    n = bmp - buff_map;
+    if ( writen_ni(STO, buff_map, n) < n )
+        fatal("write to stdout failed: %s", strerror(errno));
 }
 
 /**********************************************************************/
@@ -1032,6 +1055,38 @@ establish_child_signal_handlers (void)
 }
 
 int
+drain_input (int fd, long timeout_usec)
+{
+    fd_set rdset;
+    struct timeval tv;
+    int r;
+
+    FD_ZERO(&rdset);
+    FD_SET(fd, &rdset);
+    tv.tv_sec = timeout_usec / 1000000;
+    tv.tv_usec = timeout_usec % 1000000;
+
+    r = select(fd + 1, &rdset, NULL, NULL, &tv);
+    if ( r <= 0 )
+        return r;
+
+    if ( FD_ISSET(fd, &rdset) ) {
+        char buff_rd[TTY_RD_SZ];
+        int n;
+
+        do {
+            n = read(fd, buff_rd, 1);
+        } while ( n < 0 && errno == EINTR );
+        if ( n <= 0 )
+            return n;
+        serial_input_write(buff_rd, n);
+        return 1;
+    }
+
+    return 0;
+}
+
+int
 run_cmd(int fd, const char *cmd, const char *args_extra)
 {
     pid_t pid;
@@ -1057,21 +1112,39 @@ run_cmd(int fd, const char *cmd, const char *args_extra)
     } else if ( pid ) {
         /* father: picocom */
         int status, r;
+        long fl;
 
         /* reset the mask */
         sigprocmask(SIG_SETMASK, &sigm_old, NULL);
-        /* wait for child to finish */
-        do {
-            r = waitpid(pid, &status, 0);
-        } while ( r < 0 && errno == EINTR );
+        /* wait for child to finish, draining serial echo while it runs */
+        for (;;) {
+            do {
+                r = waitpid(pid, &status, WNOHANG);
+            } while ( r < 0 && errno == EINTR );
+            if ( r != 0 )
+                break;
+
+            drain_input(fd, 100000);
+        }
+        while ( drain_input(fd, 100000) > 0 )
+            ;
+
+        /* The child cleared O_NONBLOCK on fd to run in blocking mode.
+           File status flags are shared across fork (same open file
+           description), so restore non-blocking mode now that we're
+           back to picocom's own I/O loop. */
+        fl = fcntl(fd, F_GETFL);
+        fl |= O_NONBLOCK;
+        fcntl(fd, F_SETFL, fl);
         /* reset terminal (back to raw mode) */
         term_apply(STI, 0);
         /* re-enable SIGINT */
         sigaction(SIGINT, &old_action, NULL);
         /* check and report child return status */
         if ( WIFEXITED(status) ) {
-            fd_printf(STO, "\r\n*** exit status: %d ***\r\n",
-                      WEXITSTATUS(status));
+            if ( WEXITSTATUS(status) != 0 )
+                fd_printf(STO, "\r\n*** exit status: %d ***\r\n",
+                          WEXITSTATUS(status));
             return WEXITSTATUS(status);
         } else if ( WIFSIGNALED(status) ) {
             fd_printf(STO, "\r\n*** killed by signal: %d ***\r\n",
@@ -1088,17 +1161,15 @@ run_cmd(int fd, const char *cmd, const char *args_extra)
         char *argv[RUNCMD_ARGS_MAX + 1];
         int r;
 
-        /* unmanage terminal, and reset it to canonical mode */
-        term_drain(STI);
-        term_remove(STI);
+          /* Keep the terminal in picocom mode while the parent drains
+              serial echo from the transfer. The child only uses the serial
+              fd after dup2() below. */
         /* unmanage serial port fd, without reset */
         term_erase(fd);
         /* set serial port fd to blocking mode */
         fl = fcntl(fd, F_GETFL);
         fl &= ~O_NONBLOCK;
         fcntl(fd, F_SETFL, fl);
-        /* connect stdin and stdout to serial port */
-        close(STI);
         close(STO);
         dup2(fd, STI);
         dup2(fd, STO);
@@ -1110,10 +1181,17 @@ run_cmd(int fd, const char *cmd, const char *args_extra)
             fd_printf(STE, "Cannot parse command\n");
             exit(RUNCMD_EXEC_FAIL);
         }
-        r = split_quoted(args_extra, &argc, argv, RUNCMD_ARGS_MAX);
-        if ( r < 0 ) {
-            fd_printf(STE, "Cannot parse extra args\n");
-            exit(RUNCMD_EXEC_FAIL);
+        if (args_extra && args_extra[0] != '\0') {
+            if (argc >= RUNCMD_ARGS_MAX) {
+                fd_printf(STE, "Too many arguments\n");
+                exit(RUNCMD_EXEC_FAIL);
+            }
+            argv[argc] = strdup(args_extra);
+            if (argv[argc] == NULL) {
+                fd_printf(STE, "Out of memory\n");
+                exit(RUNCMD_EXEC_FAIL);
+            }
+            argc++;
         }
         if ( argc < 1 ) {
             fd_printf(STE, "No command given\n");
@@ -1129,8 +1207,19 @@ run_cmd(int fd, const char *cmd, const char *args_extra)
         sigprocmask(SIG_SETMASK, &sigm_old, NULL);
         execvp(argv[0], argv);
 
-        fd_printf(STE, "exec: %s\n", strerror(errno));
+        fd_printf(STE, "exec '%s': %s\n", argv[0], strerror(errno));
         exit(RUNCMD_EXEC_FAIL);
+    }
+}
+
+static void
+normalize_send_path(char *path)
+{
+    char *p;
+
+    for (p = path; *p != '\0'; p++) {
+        if (*p == '\\')
+            *p = '/';
     }
 }
 
@@ -1317,6 +1406,14 @@ do_command (unsigned char c)
             fd_printf(STO, "*** cannot read filename ***\r\n");
             break;
         }
+        if (c == KEY_SEND && access(fname, R_OK) < 0) {
+            fd_printf(STO, "*** cannot read file '%s': %s ***\r\n",
+                      fname, strerror(errno));
+            free(fname);
+            break;
+        }
+        if (c == KEY_SEND)
+            normalize_send_path(fname);
         run_cmd(tty_fd, xfr_cmd, fname);
         free(fname);
         break;
@@ -1497,7 +1594,6 @@ loop(void)
         if ( FD_ISSET(tty_fd, &rdset) ) {
 
             char buff_rd[TTY_RD_SZ];
-            char buff_map[TTY_RD_SZ * M_MAXMAP];
 
             /* read from port */
 
@@ -1512,17 +1608,7 @@ loop(void)
                 else if ( errno != EAGAIN && errno != EWOULDBLOCK )
                     fatal("read from port failed: %s", strerror(errno));
             } else {
-                int i;
-                char *bmp = &buff_map[0];
-                if ( log_fd >= 0 )
-                    if ( writen_ni(log_fd, buff_rd, n) < n )
-                        fatal("write to logfile failed: %s", strerror(errno));
-                for (i = 0; i < n; i++) {
-                    bmp += do_map(bmp, opts.imap, buff_rd[i]);
-                }
-                n = bmp - buff_map;
-                if ( writen_ni(STO, buff_map, n) < n )
-                    fatal("write to stdout failed: %s", strerror(errno));
+                serial_input_write(buff_rd, n);
             }
         }
 
@@ -1669,6 +1755,7 @@ show_usage(char *name)
     printf("  lfhex : map LF --> hex\n");
     printf("  8bithex : map 8-bit chars --> hex\n");
     printf("  nrmhex : map normal ASCII chars --> hex\n");
+    printf("  igncrcr : ignore repeated CR\n");
     printf("<?> indicates the equivalent short option.\n");
     printf("Short options are prefixed by \"-\" instead of by \"--\".\n");
 #else /* defined NO_HELP */
@@ -2020,6 +2107,46 @@ parse_args(int argc, char *argv[])
     return 0;
 }
 
+static const char *
+path_basename(const char *path)
+{
+    const char *base;
+    const char *p;
+
+    base = path;
+    for (p = path; *p != '\0'; p++) {
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    }
+    return base;
+}
+
+static void
+print_cmd_config(const char *label, const char *cmd)
+{
+    char *argv[RUNCMD_ARGS_MAX + 1];
+    int argc;
+    int i;
+
+    printf("%s", label);
+    if (cmd[0] == '\0') {
+        printf("disabled\n");
+        return;
+    }
+
+    argc = 0;
+    if (split_quoted(cmd, &argc, argv, RUNCMD_ARGS_MAX) < 0 || argc == 0) {
+        printf("%s\n", path_basename(cmd));
+        return;
+    }
+
+    for (i = 0; i < argc; i++) {
+        printf("%s%s", (i == 0) ? "" : " ", path_basename(argv[i]));
+        free(argv[i]);
+    }
+    printf("\n");
+}
+
 void show_config() {
 #ifndef NO_HELP
     printf("picocom version %s\n", VERSION_STR);
@@ -2042,10 +2169,8 @@ void show_config() {
 #if defined (UUCP_LOCK_DIR) || defined (USE_FLOCK)
     printf("nolock is      : %s\n", opts.nolock ? "yes" : "no");
 #endif
-    printf("send_cmd is    : %s\n",
-           (opts.send_cmd[0] == '\0') ? "disabled" : opts.send_cmd);
-    printf("receive_cmd is : %s\n",
-           (opts.receive_cmd[0] == '\0') ? "disabled" : opts.receive_cmd);
+    print_cmd_config("send_cmd is    : ", opts.send_cmd);
+    print_cmd_config("receive_cmd is : ", opts.receive_cmd);
     printf("imap is        : "); print_map(opts.imap);
     printf("omap is        : "); print_map(opts.omap);
     printf("emap is        : "); print_map(opts.emap);
@@ -2204,8 +2329,24 @@ main (int argc, char *argv[])
             fatal("cannot open %s: %s", opts.log_filename, strerror(errno));
     }
 
-    if ( open_and_configure_port() < 0 )
-        fatal("cannot open %s: %s", opts.port, strerror(errno));
+    if ( open_and_configure_port() < 0 ) {
+        /* Transient error (e.g. port still being released by a
+           previous process, USB-serial adapter re-enumerating).
+           Retry like we do on a mid-session disconnect, instead of
+           giving up immediately. */
+        if ( errno != EACCES && errno != EIO && errno != ENXIO )
+            fatal("cannot open %s: %s", opts.port, strerror(errno));
+        pinfo("** Cannot open %s: %s. Retrying... **\r\n",
+              opts.port, strerror(errno));
+        while ( ! sig_exit && open_and_configure_port() < 0 ) {
+            if ( errno != EACCES && errno != EIO && errno != ENXIO )
+                fatal("cannot open %s: %s", opts.port, strerror(errno));
+            sleep(1);
+        }
+        if ( sig_exit )
+            exit(EXIT_FAILURE);
+        pinfo("** Connected. **\r\n");
+    }
 
     if (opts.excl) {
 #ifndef TIOCEXCL

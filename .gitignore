@@ -5,11 +5,11 @@
 ~
 /picocom
 /test_picocom
+*.exe
 picocom.1
 picocom.1.html
 picocom.1.pdf
 node_modules/
 GNUmakefile
-<<<<<<< current
 test_picocom.log
 test_picocom.tap

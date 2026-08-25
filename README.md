@@ -47,12 +47,29 @@ An MSYS shell should report a target containing `msys`
 
 ## Using picocom on Windows
 
+The project launch scripts use `CRABAPPLE` as the Apple-1 workspace
+root, the directory that contains `picocom`, `ehbasic`,
+`applesoft-lite`, and the other project folders. If `CRABAPPLE` is not
+set, the launch scripts derive it from their own location.
+
+PowerShell:
+
+```
+$env:CRABAPPLE = (Get-Location).Path
+```
+
+MSYS shell:
+
+```
+export CRABAPPLE=$PWD
+```
+
 USB-to-serial adapters appear as COM ports. MSYS2 maps these to
 `/dev/ttyS*` device nodes where the number is one less than the COM
 port number (e.g. COM5 → `/dev/ttyS4`).
 
 ```
-picocom -b 115200 -f x /dev/ttyS4
+picocom -b 115200 -f n /dev/ttyS4
 ```
 
 If this fails with `Permission denied`, another process has the port
@@ -105,27 +122,40 @@ Press `C-c` to cancel reconnection and exit.
 ### Example: sending ASCII files to a target machine
 
 ```
-./picocom --baud 115200 --flow x --imap crcrlf --send-cmd "sed -z 's/\n/\r/g'" /dev/ttyS4
+cd "$CRABAPPLE"
+./picocom/picocom --baud 115200 --flow n --imap crcrlf --send-cmd "/usr/bin/bash ./picocom/send-paced.sh" /dev/ttyS4
 ```
 
 `--imap crcrlf` maps incoming CR to CR+LF for correct display.
-`--send-cmd` converts LF to CR in sent ASCII files, matching what most
-target machines expect as a line terminator. Use `C-a C-s` to
-send an ASCII file.
+`--send-cmd` runs `send-paced.sh`, which sends the selected file one
+line at a time with CR line endings. Use `C-a C-s` to send an ASCII
+file. The script uses slower line pacing for `.bas` files and faster
+line pacing for monitor-style files such as `.mon`. BASIC sends also
+wait briefly after the last line before returning to interactive mode.
+Optional chunk
+pacing can be supplied as extra arguments if the serial input path drops
+characters within a line, but the default BASIC behavior is line pacing
+only. The `run-crabapple` launch scripts start picocom from `CRABAPPLE`,
+so relative send paths such as `./ehbasic/basic.mon` are resolved from
+the workspace root.
 
 ### Creating a Windows shortcut
 
 To launch picocom directly from the Windows desktop or taskbar, create
-a shortcut with the following as the **Target**:
+a shortcut that starts MSYS `mintty` and runs `run-crabapple.sh`.
+That launcher derives the project root, changes to it, and starts
+picocom with the paced sender configured.
+
+Example **Target**:
 
 ```
-C:\msys64\usr\bin\mintty.exe --hold error -t "My Device" -e C:\path\to\picocom\picocom --baud 115200 --flow x --imap crcrlf --send-cmd "sed -z 's/\n/\r/g'" /dev/ttyS4
+mintty.exe --hold error -t "CrabApple" -e sh -lc '"$CRABAPPLE/picocom/run-crabapple.sh"'
 ```
 
 - `--hold error` keeps the mintty window open if picocom exits with an error
-- `-t "My Device"` sets the window title
+- `-t "CrabApple"` sets the window title
 - `-e` passes the remaining arguments as the command to run inside mintty
-- Adjust the COM port (`/dev/ttyS4`), baud rate, and flow control to match your device
+- Adjust the serial port in `run-crabapple.sh` or `run-crabapple.ps1` to match your device
 
 ## License
 

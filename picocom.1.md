@@ -616,6 +616,7 @@ is a comma-separated list of one or more of the following identifiers:
 - **lfcr** (map LF to CR),
 - **lfcrlf** (map LF to CR + LF),
 - **ignlf** (ignore LF),
+- **igncrcr** (ignore repeated CR),
 - **bsdel** (map BS to DEL),
 - **delbs** (map DEL to BS)
 - **spchex** (map special chars (< 0x20 || 0x7f), excl. CR, LF, and

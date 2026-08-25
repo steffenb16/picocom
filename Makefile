@@ -54,7 +54,7 @@ FEATURE_CONFIGFILE := 0
 endif
 endif
 
-VERSION := $(shell git describe --tags --long || echo "dev")
+VERSION := $(shell git describe --tags --long 2>/dev/null || echo "dev")
 -include version.mk
 
 PANDOC ?= pandoc
