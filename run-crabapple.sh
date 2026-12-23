@@ -21,7 +21,7 @@ fi
 cd "$crabapple"
 
 exec "$crabapple/picocom/picocom" \
-  -b 115200 \
+  -b 230400 \
   -f n \
   --imap crcrlf \
   --send-cmd "/usr/bin/bash ./picocom/send-paced.sh" \

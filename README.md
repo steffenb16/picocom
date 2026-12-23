@@ -68,8 +68,11 @@ USB-to-serial adapters appear as COM ports. MSYS2 maps these to
 `/dev/ttyS*` device nodes where the number is one less than the COM
 port number (e.g. COM5 → `/dev/ttyS4`).
 
+The CrabApple launchers use 230400 baud by default. To set that rate
+when running picocom directly:
+
 ```
-picocom -b 115200 -f n /dev/ttyS4
+picocom -b 230400 -f n /dev/ttyS4
 ```
 
 If this fails with `Permission denied`, another process has the port
@@ -123,7 +126,7 @@ Press `C-c` to cancel reconnection and exit.
 
 ```
 cd "$CRABAPPLE"
-./picocom/picocom --baud 115200 --flow n --imap crcrlf --send-cmd "/usr/bin/bash ./picocom/send-paced.sh" /dev/ttyS4
+./picocom/picocom --baud 230400 --flow n --imap crcrlf --send-cmd "/usr/bin/bash ./picocom/send-paced.sh" /dev/ttyS4
 ```
 
 `--imap crcrlf` maps incoming CR to CR+LF for correct display.

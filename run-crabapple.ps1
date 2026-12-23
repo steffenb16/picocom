@@ -10,7 +10,7 @@ $picocom = Join-Path $env:CRABAPPLE 'picocom\picocom.exe'
 Set-Location $env:CRABAPPLE
 
 & $picocom `
-    -b 115200 `
+    -b 230400 `
     -f n `
     --imap crcrlf `
     --send-cmd "bash.exe ./picocom/send-paced.sh" `
